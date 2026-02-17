@@ -136,9 +136,23 @@ function Core.Compiler.abstract_call_gf_by_type(
     sv::CC.AbsIntState,
     max_methods::Int,
 ) where {C,M}
+    argtypes = arginfo.argtypes
 
-    # invoke the default abstract call to get the default CC.CallMeta.
-    ret = @invoke CC.abstract_call_gf_by_type(
+    # Check if any matching method is a primitive. If so, short-circuit:
+    # compute the return type via NativeInterpreter (fast, uses Julia's global
+    # inference cache) instead of recursing through the full callee body
+    # (e.g. GPU stack) under MooncakeInterpreter.
+    if _has_primitive_match(C, M, interp, argtypes, atype, sv, max_methods)
+        call = _make_primitive_callmeta(interp, argtypes, atype, max_methods)
+        @static if VERSION < v"1.12-"
+            return call
+        else
+            return CC.Future{CC.CallMeta}(call)
+        end
+    end
+
+    # Not a primitive -- fall through to Julia's default inference.
+    return @invoke CC.abstract_call_gf_by_type(
         interp::CC.AbstractInterpreter,
         f::Any,
         arginfo::CC.ArgInfo,
@@ -147,41 +161,6 @@ function Core.Compiler.abstract_call_gf_by_type(
         sv::CC.AbsIntState,
         max_methods::Int,
     )
-    argtypes = arginfo.argtypes
-    if VERSION < v"1.12-"
-        𝕃ᵢ = Core.Compiler.typeinf_lattice(interp)
-        matches = Core.Compiler.find_matching_methods(
-            𝕃ᵢ,
-            argtypes,
-            atype,
-            Core.Compiler.method_table(interp),
-            Core.Compiler.InferenceParams(interp).max_union_splitting,
-            max_methods,
-        )
-    else
-        matches = Core.Compiler.find_method_matches(interp, argtypes, atype; max_methods)
-    end
-    if !isa(matches, Core.Compiler.FailedMethodMatch)
-        (; valid_worlds, applicable) = matches
-        # For all applicable method matches, we need to check if any of them could hit a primitive
-        any_prim = any_matches_primitive(applicable, C, M, interp.world)
-        if any_prim
-            @static if VERSION < v"1.12-"
-                call = ret::CC.CallMeta
-                # Keep primitives in caller IR by blocking const-folding and inlining
-                _call = widen_rettype_callmeta(call, argtypes)
-                return noinline_callmeta(_call, atype)
-            else
-                return CC.Future{CC.CallMeta}(
-                    ret::CC.Future, interp, sv
-                ) do call, interp, sv
-                    _call = widen_rettype_callmeta(call, argtypes)
-                    return noinline_callmeta(_call, atype)
-                end
-            end
-        end
-    end
-    ret
 end
 
 function any_matches_primitive(applicable, C, M, world)
@@ -196,6 +175,106 @@ function any_matches_primitive(applicable, C, M, world)
         end
     end
     false
+end
+
+# Check if any method matching `atype` is a Mooncake primitive.
+# Uses the interpreter's method table for the lookup but avoids triggering
+# full recursive inference (find_method_matches is just a method table query).
+function _has_primitive_match(
+    ::Type{C}, ::Type{M}, interp::MooncakeInterpreter, argtypes, @nospecialize(atype),
+    sv::CC.AbsIntState, max_methods::Int,
+) where {C,M}
+    @static if VERSION < v"1.12-"
+        matches = Core.Compiler.find_matching_methods(
+            Core.Compiler.typeinf_lattice(interp),
+            argtypes,
+            atype,
+            Core.Compiler.method_table(interp),
+            Core.Compiler.InferenceParams(interp).max_union_splitting,
+            max_methods,
+        )
+    else
+        matches = Core.Compiler.find_method_matches(interp, argtypes, atype; max_methods)
+    end
+    if isa(matches, Core.Compiler.FailedMethodMatch)
+        return false
+    end
+    return any_matches_primitive(matches.applicable, C, M, interp.world)
+end
+
+# Build a CallMeta for a primitive call with proper method resolution info.
+# Uses findall for method resolution (needed for :invoke nodes) and
+# NativeInterpreter for return type inference (fast, globally cached).
+function _make_primitive_callmeta(
+    interp::MooncakeInterpreter, argtypes::Vector{Any}, @nospecialize(atype), max_methods::Int,
+)
+    mt = CC.method_table(interp)
+    @static if VERSION < v"1.12-"
+        𝕃ᵢ = Core.Compiler.typeinf_lattice(interp)
+        raw_matches = Core.Compiler.find_matching_methods(
+            𝕃ᵢ, argtypes, atype, mt,
+            Core.Compiler.InferenceParams(interp).max_union_splitting,
+            max_methods,
+        )
+        if isa(raw_matches, Core.Compiler.FailedMethodMatch)
+            info = NoInlineCallInfo(CC.NoCallInfo(), atype)
+            @static if VERSION >= v"1.11-"
+                return CC.CallMeta(Any, Any, CC.Effects(), info)
+            else
+                return CC.CallMeta(Any, CC.Effects(), info)
+            end
+        end
+        inner_info = raw_matches.info
+        applicable = raw_matches.applicable
+    else
+        raw_matches = CC.findall(atype, mt; limit=max_methods)
+        if raw_matches === nothing
+            info = NoInlineCallInfo(CC.NoCallInfo(), atype)
+            return CC.CallMeta(Any, Any, CC.Effects(), info)
+        end
+        fullmatch = any(m::Core.MethodMatch -> m.fully_covers, raw_matches)
+        inner_info = CC.MethodMatchInfo(raw_matches, Core.methodtable, atype, fullmatch)
+        applicable = raw_matches.matches
+    end
+
+    # Compute return type via NativeInterpreter (fast, globally cached)
+    native_interp = CC.NativeInterpreter(interp.world)
+    rt = Union{}
+    for m_raw in applicable
+        m = m_raw::Core.MethodMatch
+        st = m.spec_types
+        st = st isa UnionAll ? Base.unwrap_unionall(st) : st
+        typ = Any[st.parameters...]
+        for i in 1:length(typ)
+            typ[i] = CC.unwraptv(typ[i])
+        end
+        inferred_rt = CC.typeinf_type(native_interp, m.method, Tuple{typ...}, m.sparams)
+        if inferred_rt === nothing
+            rt = Any
+            @goto done
+        end
+        rt = Union{rt, inferred_rt}
+    end
+    if rt === Union{}
+        rt = Any
+    end
+    @label done
+
+    # Widen Const return types when there are non-const runtime args
+    # (same logic as widen_rettype_callmeta, prevents const-folding)
+    if rt isa CC.Const
+        has_nonconst_runtime_arg = any(i -> !(argtypes[i] isa CC.Const), 2:length(argtypes))
+        if has_nonconst_runtime_arg
+            rt = CC.widenconst(rt)
+        end
+    end
+
+    info = NoInlineCallInfo(inner_info, atype)
+    @static if VERSION >= v"1.11-"
+        return CC.CallMeta(rt, Any, CC.Effects(), info)
+    else
+        return CC.CallMeta(rt, CC.Effects(), info)
+    end
 end
 
 """
